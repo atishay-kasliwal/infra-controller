@@ -1318,7 +1318,7 @@ impl InstrumentedHttpClient {
         instrumentation.metrics.observe(BmcLatencyObservation {
             status_code,
             method,
-            path: url.path(),
+            path: &templated_path(url.path()),
             server_address: &self.server_address,
             url_scheme: &self.url_scheme,
             bmc_vendor: identity.vendor.as_deref(),
@@ -1796,6 +1796,86 @@ fn bmc_error_status_code(error: &BmcError) -> Option<String> {
     }
 
     None
+}
+
+/// Redfish collections whose next path segment is a resource ID.
+const REDFISH_COLLECTIONS: &[&str] = &[
+    "Accounts",
+    "AggregationSources",
+    "Batteries",
+    "BootOptions",
+    "Cables",
+    "Certificates",
+    "Chassis",
+    "ComponentIntegrity",
+    "Connections",
+    "Controllers",
+    "Controls",
+    "DellAttributes",
+    "Drives",
+    "Endpoints",
+    "Entries",
+    "EthernetInterfaces",
+    "Fabrics",
+    "Fans",
+    "FirmwareInventory",
+    "GraphicsControllers",
+    "HostInterfaces",
+    "Jobs",
+    "JsonSchemas",
+    "LeakDetectors",
+    "LogServices",
+    "Managers",
+    "Memory",
+    "MetricDefinitions",
+    "MetricReportDefinitions",
+    "MetricReports",
+    "NetworkAdapters",
+    "NetworkDeviceFunctions",
+    "NetworkInterfaces",
+    "NetworkPorts",
+    "PCIeDevices",
+    "PCIeFunctions",
+    "Ports",
+    "PowerDomains",
+    "PowerSupplies",
+    "Processors",
+    "Registries",
+    "Roles",
+    "Sensors",
+    "SerialInterfaces",
+    "Sessions",
+    "SoftwareInventory",
+    "Storage",
+    "StorageControllers",
+    "Subscriptions",
+    "Switches",
+    "Systems",
+    "TaskMonitors",
+    "Tasks",
+    "Triggers",
+    "TrustedComponents",
+    "USBControllers",
+    "VirtualMedia",
+    "Volumes",
+    "Zones",
+];
+
+/// Replaces resource IDs in a Redfish path with `{id}`, so that the path can
+/// be a metric label with a bounded number of values. A segment is an ID when
+/// it follows a known collection, or when it starts with a digit, which covers
+/// numbered members of collections that are not listed.
+fn templated_path(path: &str) -> String {
+    let mut follows_collection = false;
+    path.split('/')
+        .map(|segment| {
+            let is_id = !segment.is_empty()
+                && (follows_collection || segment.starts_with(|c: char| c.is_ascii_digit()));
+            follows_collection = !is_id && REDFISH_COLLECTIONS.contains(&segment);
+            if is_id { "{id}" } else { segment }
+        })
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 fn post_entity_status_code(url: &Url) -> &'static str {
@@ -4177,6 +4257,48 @@ mod tests {
         server.join().expect("test server thread");
     }
 
+    #[test]
+    fn templated_path_replaces_resource_ids() {
+        for (path, expected) in [
+            ("/redfish/v1", "/redfish/v1"),
+            ("/redfish/v1/", "/redfish/v1/"),
+            ("/redfish/v1/Systems", "/redfish/v1/Systems"),
+            ("/events", "/events"),
+            (
+                "/redfish/v1/Systems/1/LogServices/Log1/Entries/4711",
+                "/redfish/v1/Systems/{id}/LogServices/{id}/Entries/{id}",
+            ),
+            (
+                "/redfish/v1/Systems/Bluefield/LogServices/EventLog/Entries/9",
+                "/redfish/v1/Systems/{id}/LogServices/{id}/Entries/{id}",
+            ),
+            (
+                "/redfish/v1/EventService/Subscriptions/42",
+                "/redfish/v1/EventService/Subscriptions/{id}",
+            ),
+            (
+                "/redfish/v1/Systems/System_0/Memory/DIMM_3/EnvironmentMetrics",
+                "/redfish/v1/Systems/{id}/Memory/{id}/EnvironmentMetrics",
+            ),
+            (
+                "/redfish/v1/Systems/1/Actions/ComputerSystem.Reset",
+                "/redfish/v1/Systems/{id}/Actions/ComputerSystem.Reset",
+            ),
+            // An ID that is also the name of a collection.
+            (
+                "/redfish/v1/Chassis/Chassis/Sensors/Fans",
+                "/redfish/v1/Chassis/{id}/Sensors/{id}",
+            ),
+            // A collection that is not listed.
+            (
+                "/redfish/v1/Oem/Vendor/Widgets/17",
+                "/redfish/v1/Oem/Vendor/Widgets/{id}",
+            ),
+        ] {
+            assert_eq!(templated_path(path), expected, "{path}");
+        }
+    }
+
     #[tokio::test]
     async fn sensor_source_document_keeps_sensor_latency_labels() {
         const SENSOR: &str = r##"{
@@ -4207,7 +4329,7 @@ mod tests {
                 metrics.lines().any(|line| {
                     line.starts_with("test_health_bmc_latency_ms_count{")
                         && line.contains("entity_type=\"Sensor\"")
-                        && line.contains("http_path=\"/redfish/v1/Chassis/1/Sensors/Power\"")
+                        && line.contains("http_path=\"/redfish/v1/Chassis/{id}/Sensors/{id}\"")
                         && line.contains(&status_label)
                         && line.ends_with(&sample_count)
                 }),
@@ -4348,7 +4470,7 @@ mod tests {
                 &[
                     &format!("http_response_status_code=\"{status}\""),
                     "http_request_method=\"GET\"",
-                    "http_path=\"/redfish/v1/TaskService/TaskMonitors/1\"",
+                    "http_path=\"/redfish/v1/TaskService/TaskMonitors/{id}\"",
                 ],
             );
         }
